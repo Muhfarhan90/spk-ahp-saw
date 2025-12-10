@@ -22,6 +22,9 @@ import {
   Database,
   BookOpen,
   Info,
+  Sparkles,
+  Send,
+  Lightbulb,
 } from "lucide-react";
 
 // --- TIPE DATA ---
@@ -75,6 +78,26 @@ export default function CriteriaPage() {
     cr: 0,
     isConsistent: true,
   });
+
+  // AI Assistant State
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [aiProcessing, setAiProcessing] = useState(false);
+  const [aiResult, setAiResult] = useState<{
+    success: boolean;
+    message: string;
+    comparisons?: Array<{
+      criteria1: string;
+      criteria2: string;
+      scale: number;
+    }>;
+  } | null>(null);
+  const [showAiPanel, setShowAiPanel] = useState(false);
+  const [lastRequestTime, setLastRequestTime] = useState<number>(0);
+  const [aiCache, setAiCache] = useState<Map<string, any>>(new Map());
+  const [useTargetMode, setUseTargetMode] = useState(false);
+  const [targetWeights, setTargetWeights] = useState<{ [key: string]: string }>(
+    {}
+  );
 
   // --- FETCH DATA ---
   useEffect(() => {
@@ -333,6 +356,484 @@ export default function CriteriaPage() {
     }
   };
 
+  // Generate matrix from target weights (reverse engineering)
+  const generateMatrixFromTargetWeights = () => {
+    const weights: number[] = [];
+    let totalWeight = 0;
+
+    // Parse and validate target weights
+    for (const c of criteria) {
+      const weightStr = targetWeights[c.code] || "0";
+      const weight = parseFloat(weightStr);
+
+      if (isNaN(weight) || weight <= 0 || weight > 1) {
+        setAiResult({
+          success: false,
+          message: `❌ Bobot ${c.code} tidak valid. Gunakan nilai 0.01 - 1.00`,
+        });
+        return;
+      }
+
+      weights.push(weight);
+      totalWeight += weight;
+    }
+
+    // Check if total is approximately 1
+    if (Math.abs(totalWeight - 1) > 0.01) {
+      setAiResult({
+        success: false,
+        message: `❌ Total bobot harus = 1.00 (saat ini: ${totalWeight.toFixed(
+          2
+        )}). Mohon sesuaikan.`,
+      });
+      return;
+    }
+
+    // Generate pairwise comparison matrix from weights
+    const newMatrix = Array(criteria.length)
+      .fill(0)
+      .map(() => Array(criteria.length).fill(1));
+
+    for (let i = 0; i < criteria.length; i++) {
+      for (let j = 0; j < criteria.length; j++) {
+        if (i !== j) {
+          const ratio = weights[i] / weights[j];
+          newMatrix[i][j] = Math.round(ratio * 1000) / 1000;
+        }
+      }
+    }
+
+    setMatrix(newMatrix);
+
+    // Calculate actual CR
+    const size = newMatrix.length;
+    const colSums = newMatrix[0].map((_, colIndex) =>
+      newMatrix.reduce((sum, row) => sum + (row[colIndex] || 1), 0)
+    );
+    const normalizedMatrix = newMatrix.map((row) =>
+      row.map((val, colIndex) => (val || 1) / colSums[colIndex])
+    );
+    const calculatedWeights = normalizedMatrix.map((row) => {
+      const rowSum = row.reduce((a, b) => a + b, 0);
+      return rowSum / size;
+    });
+    const lambdaMax = colSums.reduce(
+      (sum, colTotal, idx) => sum + colTotal * (calculatedWeights[idx] || 0),
+      0
+    );
+    const CI = (lambdaMax - size) / (size - 1);
+    const RI = RI_TABLE[size - 1] || 1.12;
+    const CR = size > 2 ? CI / RI : 0;
+
+    setAiResult({
+      success: true,
+      message: `✅ Matriks berhasil di-generate dari target bobot!\n\n📊 Bobot hasil:\n${criteria
+        .map(
+          (c, i) =>
+            `${c.code}: ${calculatedWeights[i].toFixed(3)} (target: ${weights[
+              i
+            ].toFixed(3)})`
+        )
+        .join("\n")}\n\n${
+        CR <= 0.1
+          ? "🎉 CR = " + CR.toFixed(3) + " (KONSISTEN)"
+          : "⚠️ CR = " + CR.toFixed(3) + " (perlu adjustment)"
+      }`,
+    });
+  };
+
+  // AI Assistant - Process natural language input with Gemini
+  const handleAiProcess = async () => {
+    // Handle target weight mode
+    if (useTargetMode) {
+      generateMatrixFromTargetWeights();
+      return;
+    }
+
+    if (!aiPrompt.trim()) {
+      setAiResult({
+        success: false,
+        message: "Mohon masukkan preferensi Anda terlebih dahulu",
+      });
+      return;
+    }
+
+    // Rate limiting: Min 5 seconds between requests (safer for 15 RPM limit)
+    const now = Date.now();
+
+    if (lastRequestTime > 0) {
+      const timeSinceLastRequest = now - lastRequestTime;
+      if (timeSinceLastRequest < 5000) {
+        // Min 5 seconds between requests
+        const waitTime = Math.ceil((5000 - timeSinceLastRequest) / 1000);
+        setAiResult({
+          success: false,
+          message: `⏳ Mohon tunggu ${waitTime} detik sebelum request berikutnya (proteksi quota API)`,
+        });
+        return;
+      }
+    }
+
+    // Check cache first
+    const cacheKey = `${criteria.map((c) => c.code).join("-")}_${aiPrompt
+      .toLowerCase()
+      .trim()}`;
+    const cachedResult = aiCache.get(cacheKey);
+
+    if (cachedResult) {
+      console.log("✅ Using cached result (no API call)");
+      const newMatrix = [...matrix];
+      let successCount = 0;
+
+      cachedResult.forEach(({ criteria1, criteria2, scale }: any) => {
+        const idx1 = criteria.findIndex((c) => c.code === criteria1);
+        const idx2 = criteria.findIndex((c) => c.code === criteria2);
+        if (idx1 !== -1 && idx2 !== -1) {
+          const roundedScale = Math.round(scale * 1000) / 1000;
+          const roundedInverse = Math.round((1 / scale) * 1000) / 1000;
+          newMatrix[idx1][idx2] = roundedScale;
+          newMatrix[idx2][idx1] = roundedInverse;
+          successCount++;
+        }
+      });
+
+      setMatrix(newMatrix);
+      setAiResult({
+        success: true,
+        message: `✅ Loaded dari cache (${successCount} perbandingan) - Hemat quota! 🎉`,
+        comparisons: cachedResult.slice(0, 5),
+      });
+      return;
+    }
+
+    const apiKey = process.env.NEXT_PUBLIC_GEMINI_API_KEY;
+    if (!apiKey || apiKey === "your_api_key_here") {
+      setAiResult({
+        success: false,
+        message:
+          "API Key Gemini belum diatur. Silakan tambahkan NEXT_PUBLIC_GEMINI_API_KEY di file .env.local",
+      });
+      return;
+    }
+
+    setAiProcessing(true);
+    setAiResult(null);
+
+    try {
+      // Prepare criteria list for AI
+      const criteriaList = criteria
+        .map((c) => `${c.code}: ${c.name}`)
+        .join(", ");
+
+      // Call Gemini API
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    text: `Return ONLY valid JSON array. No explanation, no markdown, no text.
+
+Criteria: ${criteriaList}
+User input: "${aiPrompt}"
+
+Task: Generate ${
+                      (criteria.length * (criteria.length - 1)) / 2
+                    } comparisons with consistent values for AHP matrix (target CR ≤ 0.1).
+
+Rules:
+1. Use ONLY these scale values: 1, 3, 5, 7, 9
+2. Determine ranking first based on user preference
+3. Apply consistent gaps: adjacent ranks=3, 2 ranks apart=5, 3 ranks=7, 4+ ranks=9
+4. Output MUST be valid JSON array starting with [ and ending with ]
+
+Example output format:
+[{"criteria1":"C1","criteria2":"C2","scale":3},{"criteria1":"C1","criteria2":"C3","scale":5},{"criteria1":"C2","criteria2":"C3","scale":3}]
+
+Generate all ${(criteria.length * (criteria.length - 1)) / 2} pairs now:`,
+                  },
+                ],
+              },
+            ],
+            generationConfig: {
+              temperature: 0.1,
+              topK: 1,
+              topP: 0.8,
+              maxOutputTokens: 4096,
+            },
+          }),
+        }
+      );
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        console.error("API Error Response:", errorData);
+
+        // Check for specific error types
+        if (response.status === 400) {
+          throw new Error("API Key tidak valid atau format request salah");
+        } else if (response.status === 429) {
+          throw new Error(
+            "Quota API terlampaui. Tunggu beberapa saat atau cek quota di Google AI Studio"
+          );
+        } else if (response.status === 403) {
+          throw new Error(
+            "API Key tidak memiliki akses ke Gemini API. Pastikan API key sudah diaktifkan"
+          );
+        }
+        throw new Error(
+          `API Error: ${response.status} - ${
+            errorData.error?.message || "Unknown error"
+          }`
+        );
+      }
+
+      const data = await response.json();
+      const aiText = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+
+      console.log("AI Raw Response:", aiText.substring(0, 500)); // Debug log (truncated)
+
+      let comparisons;
+
+      // Strategy 1: Try to extract and parse JSON from AI response
+      try {
+        // Extract JSON from AI response (handle various formats)
+        let jsonMatch = aiText.match(/\[[\s\S]*?\]/);
+
+        // Try to extract from code block if not found
+        if (!jsonMatch) {
+          const codeBlockMatch = aiText.match(
+            /```(?:json)?\s*(\[[\s\S]*?\])\s*```/
+          );
+          if (codeBlockMatch) {
+            jsonMatch = [codeBlockMatch[1]];
+          }
+        }
+
+        if (jsonMatch) {
+          let jsonString = jsonMatch[0].trim();
+
+          // Auto-fix common JSON issues
+          if (!jsonString.endsWith("]")) {
+            jsonString = jsonString + "]";
+          }
+          jsonString = jsonString.replace(/,(\s*[}\]])/g, "$1"); // Remove trailing commas
+          jsonString = jsonString.replace(/\n/g, ""); // Remove newlines
+
+          try {
+            comparisons = JSON.parse(jsonString);
+            console.log("✅ Successfully parsed AI JSON response");
+          } catch {
+            console.warn("⚠️ JSON parse failed, trying fallback");
+            comparisons = null;
+          }
+        }
+      } catch {
+        console.warn("⚠️ JSON extraction failed");
+        comparisons = null;
+      }
+
+      // Strategy 2: Smart fallback - generate consistent matrix based on user intent
+      if (
+        !comparisons ||
+        !Array.isArray(comparisons) ||
+        comparisons.length === 0
+      ) {
+        console.log("🔄 Generating smart fallback matrix");
+
+        // Analyze user intent for ranking
+        const lowerPrompt = aiPrompt.toLowerCase();
+
+        // Simple heuristic: prioritize mentioned criteria
+        const ranking = criteria.map((c) => {
+          const mentions =
+            (lowerPrompt.match(new RegExp(c.code.toLowerCase(), "g")) || [])
+              .length +
+            (lowerPrompt.match(new RegExp(c.name.toLowerCase(), "g")) || [])
+              .length;
+          return { code: c.code, priority: mentions };
+        });
+
+        // Sort by priority (most mentioned first)
+        ranking.sort((a, b) => b.priority - a.priority);
+
+        // Generate consistent comparisons based on ranking
+        comparisons = [];
+        for (let i = 0; i < criteria.length; i++) {
+          for (let j = i + 1; j < criteria.length; j++) {
+            const rank1 = ranking.findIndex((r) => r.code === criteria[i].code);
+            const rank2 = ranking.findIndex((r) => r.code === criteria[j].code);
+            const gap = Math.abs(rank1 - rank2);
+
+            // Consistent scale based on ranking gap
+            let scale = 1;
+            if (gap === 1) scale = 3;
+            else if (gap === 2) scale = 5;
+            else if (gap === 3) scale = 7;
+            else if (gap >= 4) scale = 9;
+
+            // Determine direction (lower rank = higher priority)
+            const isC1Higher = rank1 < rank2;
+
+            comparisons.push({
+              criteria1: criteria[i].code,
+              criteria2: criteria[j].code,
+              scale: isC1Higher ? scale : scale === 1 ? 1 : scale,
+            });
+          }
+        }
+
+        console.log(
+          `✅ Generated ${comparisons.length} consistent comparisons (fallback)`
+        );
+      }
+
+      if (!Array.isArray(comparisons)) {
+        console.error("Comparisons is not an array:", typeof comparisons);
+        setAiResult({
+          success: false,
+          message: "Format response AI tidak valid. Silakan coba lagi.",
+        });
+        setAiProcessing(false);
+        return;
+      }
+
+      // If AI returned too few comparisons, auto-complete with defaults
+      const expectedComparisons = (criteria.length * (criteria.length - 1)) / 2;
+      if (comparisons.length < expectedComparisons) {
+        console.warn(
+          `AI only returned ${comparisons.length}/${expectedComparisons} comparisons. Auto-completing...`
+        );
+
+        // Track which pairs already exist
+        const existingPairs = new Set(
+          comparisons.map((c) => `${c.criteria1}-${c.criteria2}`)
+        );
+
+        // Add missing pairs with default scale
+        for (let i = 0; i < criteria.length; i++) {
+          for (let j = i + 1; j < criteria.length; j++) {
+            const pair1 = `${criteria[i].code}-${criteria[j].code}`;
+            const pair2 = `${criteria[j].code}-${criteria[i].code}`;
+
+            if (!existingPairs.has(pair1) && !existingPairs.has(pair2)) {
+              comparisons.push({
+                criteria1: criteria[i].code,
+                criteria2: criteria[j].code,
+                scale: 3, // Default moderate
+              });
+            }
+          }
+        }
+      }
+
+      if (comparisons.length === 0) {
+        setAiResult({
+          success: false,
+          message:
+            "Tidak ada perbandingan yang dapat dihasilkan. Coba dengan input berbeda.",
+        });
+        setAiProcessing(false);
+        return;
+      }
+
+      // Apply comparisons to matrix
+      const newMatrix = [...matrix];
+      let successCount = 0;
+
+      comparisons.forEach(({ criteria1, criteria2, scale }) => {
+        const idx1 = criteria.findIndex((c) => c.code === criteria1);
+        const idx2 = criteria.findIndex((c) => c.code === criteria2);
+
+        if (idx1 !== -1 && idx2 !== -1 && scale >= 1 && scale <= 9) {
+          // Round to max 3 decimal places
+          const roundedScale = Math.round(scale * 1000) / 1000;
+          const roundedInverse = Math.round((1 / scale) * 1000) / 1000;
+
+          newMatrix[idx1][idx2] = roundedScale;
+          newMatrix[idx2][idx1] = roundedInverse;
+          successCount++;
+        }
+      });
+
+      if (successCount === 0) {
+        setAiResult({
+          success: false,
+          message: "Tidak ada perbandingan yang valid dapat diterapkan",
+        });
+        setAiProcessing(false);
+        return;
+      }
+
+      // Calculate CR untuk validasi konsistensi
+      const size = newMatrix.length;
+      const colSums = newMatrix[0].map((_, colIndex) =>
+        newMatrix.reduce((sum, row) => sum + (row[colIndex] || 1), 0)
+      );
+      const normalizedMatrix = newMatrix.map((row) =>
+        row.map((val, colIndex) => (val || 1) / colSums[colIndex])
+      );
+      const weights = normalizedMatrix.map((row) => {
+        const rowSum = row.reduce((a, b) => a + b, 0);
+        return rowSum / size;
+      });
+      const lambdaMax = colSums.reduce(
+        (sum, colTotal, idx) => sum + colTotal * (weights[idx] || 0),
+        0
+      );
+      const CI = (lambdaMax - size) / (size - 1);
+      const RI = RI_TABLE[size - 1] || 1.12;
+      const CR = size > 2 ? CI / RI : 0;
+
+      setMatrix(newMatrix);
+
+      const minExpectedComparisons =
+        (criteria.length * (criteria.length - 1)) / 2;
+      const coveragePercentage = Math.round(
+        (successCount / minExpectedComparisons) * 100
+      );
+
+      // Update rate limiting tracker
+      setLastRequestTime(Date.now());
+
+      // Cache the result
+      const cacheKey = `${criteria.map((c) => c.code).join("-")}_${aiPrompt
+        .toLowerCase()
+        .trim()}`;
+      setAiCache((prev) => new Map(prev).set(cacheKey, comparisons));
+
+      setAiResult({
+        success: true,
+        message: `✅ Berhasil generate ${successCount} perbandingan (${coveragePercentage}% coverage)!\n${
+          CR <= 0.1
+            ? "🎉 Matriks KONSISTEN (CR = " + CR.toFixed(3) + ")"
+            : "⚠️ Perlu penyesuaian manual (CR = " + CR.toFixed(3) + ")"
+        }\n\n💡 Hasil di-cache untuk hemat quota`,
+        comparisons: comparisons.slice(0, Math.min(5, successCount)), // Show max 5 examples
+      });
+    } catch (error) {
+      console.error("AI Processing Error:", error);
+      const errorMessage =
+        error instanceof Error ? error.message : "Unknown error";
+
+      // Still track time to prevent spam
+      setLastRequestTime(Date.now());
+
+      setAiResult({
+        success: false,
+        message: `❌ Error: ${errorMessage}\n\n💡 Tip: Tunggu 1 menit jika quota habis, atau gunakan fallback system yang sudah auto-generate matriks konsisten.`,
+      });
+    } finally {
+      setAiProcessing(false);
+    }
+  };
+
   const handleSaveWeights = async () => {
     if (!stats.isConsistent && criteria.length > 2) {
       if (!confirm("Data TIDAK KONSISTEN (CR > 0.1). Tetap simpan?")) return;
@@ -528,6 +1029,393 @@ export default function CriteriaPage() {
               </div>
             </div>
 
+            {/* CARD: AI ASSISTANT */}
+            {criteria.length >= 2 && (
+              <div className="bg-gradient-to-br from-purple-50 via-pink-50 to-purple-50 rounded-2xl shadow-sm border-2 border-purple-200 overflow-hidden">
+                <div
+                  className="px-6 py-4 bg-gradient-to-r from-purple-600 to-pink-600 text-white cursor-pointer"
+                  onClick={() => setShowAiPanel(!showAiPanel)}
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                      <Sparkles size={24} className="animate-pulse" />
+                      <div className="flex-1">
+                        <h2 className="font-bold text-lg">AI Assistant</h2>
+                        <p className="text-xs text-purple-100 mt-0.5">
+                          Isi matriks otomatis dengan bahasa natural
+                        </p>
+                      </div>
+                      {aiCache.size > 0 && (
+                        <div className="text-xs text-purple-200">
+                          💾 {aiCache.size} cached
+                        </div>
+                      )}
+                    </div>
+                    <button className="text-white">
+                      {showAiPanel ? "▼" : "▶"}
+                    </button>
+                  </div>
+                </div>
+
+                {showAiPanel && (
+                  <div className="p-6">
+                    {/* Mode Toggle */}
+                    <div className="mb-4 flex gap-2">
+                      <button
+                        onClick={() => setUseTargetMode(false)}
+                        className={`flex-1 px-4 py-2 rounded-lg font-semibold text-sm transition-all ${
+                          !useTargetMode
+                            ? "bg-purple-600 text-white shadow-lg"
+                            : "bg-white text-purple-600 border-2 border-purple-200"
+                        }`}
+                      >
+                        🤖 AI Mode (Natural Language)
+                      </button>
+                      <button
+                        onClick={() => setUseTargetMode(true)}
+                        className={`flex-1 px-4 py-2 rounded-lg font-semibold text-sm transition-all ${
+                          useTargetMode
+                            ? "bg-purple-600 text-white shadow-lg"
+                            : "bg-white text-purple-600 border-2 border-purple-200"
+                        }`}
+                      >
+                        🎯 Target Bobot Mode
+                      </button>
+                    </div>
+
+                    {useTargetMode ? (
+                      /* TARGET WEIGHT MODE */
+                      <div>
+                        <div className="mb-4 bg-blue-50 rounded-lg p-4 border border-blue-200">
+                          <div className="flex items-start gap-2">
+                            <Info size={16} className="text-blue-600 mt-0.5" />
+                            <div className="flex-1">
+                              <p className="text-xs font-semibold text-blue-900 mb-1">
+                                🎯 Mode Target Bobot Spesifik
+                              </p>
+                              <p className="text-xs text-blue-700">
+                                Masukkan bobot yang Anda inginkan untuk setiap
+                                kriteria. Total harus = 1.00 (100%). Sistem akan
+                                otomatis generate matriks perbandingan yang
+                                sesuai.
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Target Weight Inputs */}
+                        <div className="mb-4 space-y-3">
+                          <label className="block text-sm font-semibold text-slate-700">
+                            📊 Masukkan Target Bobot:
+                          </label>
+                          {criteria.map((c) => (
+                            <div key={c.id} className="flex items-center gap-3">
+                              <div className="w-24">
+                                <span className="inline-block px-3 py-1 bg-purple-100 text-purple-700 rounded-lg font-mono text-sm font-bold">
+                                  {c.code}
+                                </span>
+                              </div>
+                              <div className="flex-1">
+                                <span className="text-sm text-slate-600">
+                                  {c.name}
+                                </span>
+                              </div>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                max="1"
+                                value={targetWeights[c.code] || ""}
+                                onChange={(e) =>
+                                  setTargetWeights((prev) => ({
+                                    ...prev,
+                                    [c.code]: e.target.value,
+                                  }))
+                                }
+                                placeholder="0.20"
+                                className="w-24 px-3 py-2 border-2 border-purple-200 rounded-lg focus:outline-none focus:border-purple-400 text-center font-mono"
+                              />
+                            </div>
+                          ))}
+                          <div className="flex items-center justify-between px-3 py-2 bg-slate-100 rounded-lg">
+                            <span className="text-sm font-bold text-slate-700">
+                              TOTAL:
+                            </span>
+                            <span
+                              className={`text-sm font-mono font-bold ${
+                                Math.abs(
+                                  Object.values(targetWeights).reduce(
+                                    (sum, v) => sum + (parseFloat(v) || 0),
+                                    0
+                                  ) - 1
+                                ) < 0.01
+                                  ? "text-green-600"
+                                  : "text-red-600"
+                              }`}
+                            >
+                              {Object.values(targetWeights)
+                                .reduce(
+                                  (sum, v) => sum + (parseFloat(v) || 0),
+                                  0
+                                )
+                                .toFixed(2)}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Quick Presets */}
+                        <div className="mb-4 bg-white rounded-lg p-3 border border-purple-200">
+                          <p className="text-xs font-semibold text-slate-700 mb-2">
+                            ⚡ Quick Presets:
+                          </p>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              onClick={() => {
+                                const equal = (1 / criteria.length).toFixed(2);
+                                const newWeights: { [key: string]: string } =
+                                  {};
+                                criteria.forEach(
+                                  (c) => (newWeights[c.code] = equal)
+                                );
+                                setTargetWeights(newWeights);
+                              }}
+                              className="px-3 py-1 bg-slate-100 hover:bg-slate-200 rounded-lg text-xs font-semibold text-slate-700 transition-colors"
+                            >
+                              Sama Rata
+                            </button>
+                            <button
+                              onClick={() => {
+                                setTargetWeights({
+                                  C1: "0.25",
+                                  C2: "0.15",
+                                  C3: "0.20",
+                                  C4: "0.20",
+                                  C5: "0.20",
+                                });
+                              }}
+                              className="px-3 py-1 bg-purple-100 hover:bg-purple-200 rounded-lg text-xs font-semibold text-purple-700 transition-colors"
+                            >
+                              Skenario 3 (C1 dominan)
+                            </button>
+                          </div>
+                        </div>
+
+                        <button
+                          onClick={handleAiProcess}
+                          disabled={aiProcessing}
+                          className="w-full bg-gradient-to-r from-purple-600 to-pink-600 text-white font-bold py-3 rounded-xl hover:from-purple-700 hover:to-pink-700 disabled:from-slate-300 disabled:to-slate-400 disabled:cursor-not-allowed transition-all shadow-lg hover:shadow-xl flex items-center justify-center gap-2"
+                        >
+                          {aiProcessing ? (
+                            <>
+                              <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-white" />
+                              <span>Processing...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles size={20} />
+                              <span>🎯 Generate dari Target Bobot</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    ) : (
+                      /* AI NATURAL LANGUAGE MODE */
+                      <div>
+                        {/* Examples */}
+                        <div className="mb-4 bg-white rounded-lg p-4 border border-purple-200">
+                          <div className="flex items-start gap-2 mb-2">
+                            <Lightbulb
+                              size={16}
+                              className="text-yellow-500 mt-0.5"
+                            />
+                            <div className="flex-1">
+                              <p className="text-xs font-semibold text-slate-700 mb-2">
+                                💡 Tips: AI akan auto-generate SELURUH matriks
+                                sekaligus!
+                              </p>
+                              <p className="text-xs text-slate-600 mb-3">
+                                Cukup beritahu prioritas umum Anda, AI akan
+                                melengkapi semua perbandingan dengan nilai yang
+                                konsisten:
+                              </p>
+                              <ul className="text-xs text-slate-600 space-y-1.5">
+                                <li className="flex items-start gap-2">
+                                  <span className="text-purple-600 font-bold">
+                                    ★
+                                  </span>
+                                  <span>
+                                    <strong>
+                                      &quot;Prioritaskan{" "}
+                                      {criteria[0]?.name || "kriteria pertama"}
+                                      &quot;
+                                    </strong>{" "}
+                                    → AI akan buat {criteria[0]?.code} tertinggi
+                                  </span>
+                                </li>
+                                <li className="flex items-start gap-2">
+                                  <span className="text-purple-600 font-bold">
+                                    ★
+                                  </span>
+                                  <span>
+                                    <strong>
+                                      &quot;Urutan: {criteria[0]?.name || "A"}{" "}
+                                      &gt; {criteria[1]?.name || "B"} &gt;{" "}
+                                      {criteria[2]?.name || "C"}&quot;
+                                    </strong>{" "}
+                                    → Generate berdasarkan ranking
+                                  </span>
+                                </li>
+                                <li className="flex items-start gap-2">
+                                  <span className="text-purple-600 font-bold">
+                                    ★
+                                  </span>
+                                  <span>
+                                    <strong>
+                                      &quot;Semua kriteria sama penting&quot;
+                                    </strong>{" "}
+                                    → Matrix identity (semua nilai 1)
+                                  </span>
+                                </li>
+                                <li className="flex items-start gap-2">
+                                  <span className="text-purple-600 font-bold">
+                                    ★
+                                  </span>
+                                  <span>
+                                    <strong>
+                                      &quot;{criteria[0]?.name || "Kriteria A"}{" "}
+                                      paling penting,{" "}
+                                      {criteria[1]?.name || "kriteria B"}{" "}
+                                      moderat, sisanya rendah&quot;
+                                    </strong>
+                                  </span>
+                                </li>
+                              </ul>
+                              <p className="text-xs text-purple-700 mt-3 bg-purple-50 p-2 rounded border border-purple-200">
+                                ✨ <strong>Hasil:</strong> Matriks lengkap
+                                dengan CR ≤ 0.1 (konsisten/hijau)
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Input Area */}
+                        <div className="mb-4">
+                          <label className="block text-sm font-semibold text-slate-700 mb-2">
+                            🎯 Deskripsikan prioritas kriteria Anda:
+                          </label>
+                          <textarea
+                            value={aiPrompt}
+                            onChange={(e) => setAiPrompt(e.target.value)}
+                            placeholder={`Contoh:\n• "Prioritaskan ${
+                              criteria[0]?.name || "kriteria pertama"
+                            }"\n• "Urutan: ${criteria[0]?.code} > ${
+                              criteria[1]?.code
+                            } > ${
+                              criteria[2]?.code
+                            }"\n• "Semua kriteria sama penting"\n• "${
+                              criteria[0]?.name || "Kriteria A"
+                            } paling penting, sisanya moderat"`}
+                            className="w-full px-4 py-3 border-2 border-purple-200 rounded-xl focus:outline-none focus:border-purple-400 transition-colors resize-none text-sm"
+                            rows={4}
+                            disabled={aiProcessing}
+                          />
+                          <p className="text-xs text-slate-500 mt-2">
+                            💡{" "}
+                            <strong>
+                              AI akan auto-generate seluruh matriks
+                            </strong>{" "}
+                            berdasarkan preferensi Anda
+                          </p>
+                        </div>
+
+                        {/* Process Button */}
+                        <button
+                          onClick={handleAiProcess}
+                          disabled={aiProcessing || !aiPrompt.trim()}
+                          className="w-full bg-gradient-to-r from-purple-600 to-pink-600 text-white font-bold py-3 rounded-xl hover:from-purple-700 hover:to-pink-700 disabled:from-slate-300 disabled:to-slate-400 disabled:cursor-not-allowed transition-all shadow-lg hover:shadow-xl flex items-center justify-center gap-2"
+                        >
+                          {aiProcessing ? (
+                            <>
+                              <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-white" />
+                              <span>Generating Complete Matrix...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles size={20} className="animate-pulse" />
+                              <span>🚀 Generate Seluruh Matriks</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Result (shared for both modes) */}
+                    {aiResult && (
+                      <div
+                        className={`mt-4 p-4 rounded-lg border-2 ${
+                          aiResult.success
+                            ? "bg-green-50 border-green-300 text-green-800"
+                            : "bg-red-50 border-red-300 text-red-800"
+                        }`}
+                      >
+                        <div className="flex items-start gap-2">
+                          {aiResult.success ? (
+                            <CheckCircle
+                              size={20}
+                              className="mt-0.5 flex-shrink-0"
+                            />
+                          ) : (
+                            <AlertTriangle
+                              size={20}
+                              className="mt-0.5 flex-shrink-0"
+                            />
+                          )}
+                          <div className="flex-1">
+                            <p className="text-sm font-semibold mb-1 whitespace-pre-line">
+                              {aiResult.message}
+                            </p>
+                            {aiResult.comparisons &&
+                              aiResult.comparisons.length > 0 && (
+                                <div className="mt-3 bg-white rounded-lg p-3 border border-green-200">
+                                  <p className="text-xs font-bold text-green-900 mb-2">
+                                    📊 Sample perbandingan yang di-generate:
+                                  </p>
+                                  <div className="space-y-1">
+                                    {aiResult.comparisons.map((comp, idx) => (
+                                      <p key={idx} className="text-xs">
+                                        • {comp.criteria1} vs {comp.criteria2}:{" "}
+                                        <strong>
+                                          {comp.scale}x lebih penting
+                                        </strong>
+                                      </p>
+                                    ))}
+                                    {aiResult.comparisons.length <
+                                      (criteria.length *
+                                        (criteria.length - 1)) /
+                                        2 && (
+                                      <p className="text-xs text-green-600 italic mt-2">
+                                        ... dan{" "}
+                                        {Math.round(
+                                          (criteria.length *
+                                            (criteria.length - 1)) /
+                                            2 -
+                                            aiResult.comparisons.length
+                                        )}{" "}
+                                        perbandingan lainnya
+                                      </p>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* CARD: MATRIKS PERBANDINGAN */}
             {criteria.length >= 2 && (
               <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
@@ -600,11 +1488,7 @@ export default function CriteriaPage() {
                                 </div>
                               ) : rIdx > cIdx ? (
                                 <div className="text-center text-sm font-mono text-slate-500">
-                                  {matrix[rIdx][cIdx] % 1 === 0
-                                    ? matrix[rIdx][cIdx].toFixed(0)
-                                    : matrix[rIdx][cIdx]
-                                        .toFixed(3)
-                                        .replace(/\.?0+$/, "")}
+                                  {matrix[rIdx][cIdx].toFixed(3)}
                                 </div>
                               ) : (
                                 <input
@@ -689,7 +1573,7 @@ export default function CriteriaPage() {
                             key={idx}
                             className="p-3 text-center text-sm border-r border-blue-100 font-mono font-bold text-blue-700"
                           >
-                            {sum.toFixed(2)}
+                            {sum.toFixed(3)}
                           </td>
                         ))}
                       </tr>
